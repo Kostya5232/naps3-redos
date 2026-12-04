@@ -211,7 +211,7 @@ class LocalScannerDiscoveryTests(unittest.TestCase):
         )
         result = SimpleNamespace(returncode=0, stdout=help_output)
         with mock.patch.object(naps3, "IS_WINDOWS", False), mock.patch.object(
-            naps3, "discover_loopback_escl_url", return_value=""
+            naps3, "discover_loopback_escl_scanners", return_value=[]
         ), mock.patch.object(
             naps3, "list_system_sane_devices", return_value=listing
         ), mock.patch.object(
@@ -237,6 +237,54 @@ class LocalScannerDiscoveryTests(unittest.TestCase):
             profiles[0],
         )
         self.assertIsNone(naps3.choose_usb_profile(profiles, "Kyocera"))
+
+    def test_pantum_proxy_and_epson_sane_are_both_available(self) -> None:
+        epson_id = "epson2:libusb:001:008"
+        listing = (
+            f"device `{epson_id}' is a Epson flatbed scanner\n"
+            "device `epson2:net:192.0.2.34' is a Epson network scanner\n"
+            "device `airscan:e0:Pantum' is a Pantum scanner\n"
+        )
+        pantum = ("http://127.0.0.1:60000/eSCL", b"<ScannerCapabilities>"
+                  b"<MakeAndModel>Pantum MFP</MakeAndModel></ScannerCapabilities>")
+        second_proxy = ("http://127.0.0.1:60001/eSCL", b"<ScannerCapabilities>"
+                        b"<MakeAndModel>Other MFP</MakeAndModel></ScannerCapabilities>")
+        with mock.patch.object(naps3, "IS_WINDOWS", False), mock.patch.object(
+            naps3, "discover_loopback_escl_scanners", return_value=[pantum, second_proxy]
+        ), mock.patch.object(
+            naps3, "list_system_sane_devices", return_value=listing
+        ), mock.patch.object(
+            naps3, "query_sane_options", return_value=SimpleNamespace(
+                returncode=0, stdout=b"  --source Flatbed [Flatbed]\n",
+            ),
+        ) as probe:
+            profiles = naps3.discover_usb_scanners("Pantum MFP")
+        self.assertEqual([profile["name"] for profile in profiles], [
+            "Pantum MFP", "Other MFP", "Epson flatbed scanner",
+        ])
+        self.assertEqual(profiles[2]["device_id"], epson_id)
+        probe.assert_called_once_with(epson_id, 5)
+
+    def test_linux_startup_offers_usb_choice_instead_of_saving_first_device(self) -> None:
+        profiles = [{"name": "Pantum MFP"}, {"name": "Epson flatbed scanner"}]
+        owner = SimpleNamespace(
+            scanner_profile=None,
+            set_busy=mock.Mock(),
+            _set_device_status=mock.Mock(),
+            set_status=mock.Mock(),
+            match_entry=SimpleNamespace(get_text=lambda: "Pantum MFP"),
+            _startup_usb_choices_ready=mock.Mock(),
+            _profile_ready=mock.Mock(),
+        )
+        with mock.patch.object(naps3, "IS_WINDOWS", False), mock.patch.object(
+            naps3, "discover_usb_scanners", return_value=profiles
+        ), mock.patch.object(
+            naps3.threading, "Thread",
+            side_effect=lambda *, target, daemon: SimpleNamespace(start=target),
+        ), mock.patch.object(naps3.GLib, "idle_add") as idle:
+            naps3.MainWindow.initialize_scanner_profile(owner)
+        idle.assert_called_once_with(owner._startup_usb_choices_ready, profiles)
+        self.assertIsNone(owner.scanner_profile)
 
     def test_same_scanner_with_wia_and_twain_requires_explicit_choice(self) -> None:
         profiles = [
@@ -307,7 +355,7 @@ class NetworkScannerDiscoveryTests(unittest.TestCase):
         ) + b"\0"
 
     @classmethod
-    def _mdns_response(cls) -> bytes:
+    def _mdns_response(cls, address: str = "192.168.10.45") -> bytes:
         service = "_uscan._tcp.local"
         instance = "Office MFP._uscan._tcp.local"
         target = "office-printer.local"
@@ -319,7 +367,7 @@ class NetworkScannerDiscoveryTests(unittest.TestCase):
                 + data
             )
 
-        text_values = (b"ty=Office MFP", b"rs=eSCL")
+        text_values = (b"ty=Office MFP", b"rs=eSCL", b"UUID=office-device-123")
         text = b"".join(bytes([len(value)]) + value for value in text_values)
         records = [
             record(service, 12, cls._dns_name(instance)),
@@ -329,7 +377,7 @@ class NetworkScannerDiscoveryTests(unittest.TestCase):
                 struct.pack("!HHH", 0, 0, 8080) + cls._dns_name(target),
             ),
             record(instance, 16, text),
-            record(target, 1, socket.inet_aton("192.168.10.45")),
+            record(target, 1, socket.inet_aton(address)),
         ]
         return struct.pack("!6H", 0, 0x8400, 0, len(records), 0, 0) + b"".join(records)
 
@@ -344,7 +392,71 @@ class NetworkScannerDiscoveryTests(unittest.TestCase):
                 "ip": "192.168.10.45",
                 "id": "",
                 "url": "http://192.168.10.45:8080/eSCL",
+                "mdns_instance": "Office MFP._uscan._tcp.local",
+                "mdns_hostname": "office-printer.local",
+                "mdns_uuid": "office-device-123",
             }],
+        )
+
+    def test_selected_mdns_scanner_follows_new_ip_not_another_device(self) -> None:
+        old_packets = [(self._mdns_response(), "192.168.10.45")]
+        new_packets = [(self._mdns_response("192.168.10.87"), "192.168.10.87")]
+        profile = {
+            "name": "Office MFP",
+            "url": "http://192.168.10.45:8080/eSCL",
+            "ip": "192.168.10.45",
+            "device_id": "airscan:e0:Office MFP",
+            "connection_kind": "network",
+        }
+        bound = naps3.bind_network_profile_identity(profile, old_packets)
+        self.assertEqual(bound["mdns_instance"], "Office MFP._uscan._tcp.local")
+        with mock.patch.object(naps3, "fetch_escl_capabilities", return_value=b"capabilities"):
+            refreshed = naps3.refresh_network_profile(bound, new_packets)
+        self.assertEqual(refreshed["url"], "http://192.168.10.87:8080/eSCL")
+        self.assertEqual(refreshed["ip"], "192.168.10.87")
+        self.assertEqual(refreshed["device_id"], "")
+        self.assertEqual(profile["url"], "http://192.168.10.45:8080/eSCL")
+
+    def test_missing_selected_mdns_identity_does_not_choose_same_model(self) -> None:
+        profile = {
+            "name": "Office MFP", "connection_kind": "network",
+            "url": "http://192.168.10.45:8080/eSCL",
+            "mdns_instance": "My selected scanner._uscan._tcp.local",
+        }
+        with mock.patch.object(naps3, "fetch_escl_capabilities") as probe:
+            with self.assertRaisesRegex(naps3.Naps3Error, "выбранный сетевой"):
+                naps3.refresh_network_profile(
+                    profile, [(self._mdns_response(), "192.168.10.45")]
+                )
+        probe.assert_not_called()
+
+    def test_named_network_profile_keeps_hostname(self) -> None:
+        profile = {
+            "name": "Kyocera", "connection_kind": "network",
+            "url": "http://kyocera-office.local:80/eSCL",
+        }
+        with mock.patch.object(naps3, "_collect_mdns_packets") as discovery:
+            self.assertIs(naps3.bind_network_profile_identity(profile), profile)
+            self.assertIs(naps3.refresh_network_profile(profile), profile)
+        discovery.assert_not_called()
+
+    def test_network_connection_remembers_mdns_identity(self) -> None:
+        capabilities = b"<ScannerCapabilities><MakeAndModel>Office MFP</MakeAndModel></ScannerCapabilities>"
+        with mock.patch.object(naps3, "IS_WINDOWS", True), mock.patch.object(
+            naps3, "network_escl_url", return_value="http://192.168.10.45:8080/eSCL"
+        ), mock.patch.object(
+            naps3, "fetch_escl_capabilities", return_value=capabilities
+        ), mock.patch.object(
+            naps3, "_collect_mdns_packets",
+            return_value=[(self._mdns_response(), "192.168.10.45")],
+        ):
+            profile = naps3.build_network_profile("", "192.168.10.45")
+        self.assertEqual(profile["mdns_instance"], "Office MFP._uscan._tcp.local")
+
+    def test_secure_escl_url_defaults_to_https_port(self) -> None:
+        self.assertEqual(
+            naps3.normalized_escl_url("https://office-printer.local/eSCL"),
+            "https://office-printer.local:443/eSCL",
         )
 
     def test_windows_network_discovery_probes_advertised_escl_url(self) -> None:
@@ -392,7 +504,9 @@ class NetworkScannerDiscoveryTests(unittest.TestCase):
             return_value="http://192.168.10.45:8080/eSCL",
         ), mock.patch.object(
             naps3, "fetch_escl_capabilities", return_value=capabilities
-        ), mock.patch.object(naps3, "discover_network_scanners") as discovery:
+        ), mock.patch.object(naps3, "discover_network_scanners") as discovery, mock.patch.object(
+            naps3, "_collect_mdns_packets", return_value=[]
+        ):
             profile = naps3.build_network_profile("", "192.168.10.45")
 
         self.assertEqual(profile["name"], "Office MFP")
@@ -542,6 +656,9 @@ class ExportTests(unittest.TestCase):
         if pdfinfo:
             metadata = subprocess.run(
                 [pdfinfo, str(output)], check=True, text=True,
+                # Windows pdfinfo may emit localized metadata in the console
+                # code page; the ASCII page count is independent of it.
+                encoding="utf-8", errors="replace",
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             ).stdout
             self.assertRegex(metadata, rf"(?m)^Pages:\s+{expected}$")
@@ -637,6 +754,7 @@ class CancellationTests(unittest.TestCase):
     def test_cancel_ready_resets_ui_without_error_dialog(self) -> None:
         calls: list[tuple[str, object]] = []
         owner = SimpleNamespace(
+            scanner_profile=None,
             cancel_requested=True,
             current_process=object(),
             current_escl_job_url="http://scanner/job",
@@ -878,6 +996,7 @@ class TwainProgressTests(unittest.TestCase):
                 while owner.current_process is not process and time.monotonic() < deadline:
                     time.sleep(0.01)
                 self.assertIs(owner.current_process, process)
+                self.assertEqual(owner._set_device_profile.call_args.args[2], "checking")
                 with Image.new("RGB", (20, 20), "white") as image:
                     image.save(scan_dir / "raw-0001.bmp.part", format="BMP")
                 (scan_dir / "raw-0001.bmp.part").replace(scan_dir / "raw-0001.bmp")
@@ -910,6 +1029,7 @@ class TwainProgressTests(unittest.TestCase):
                 image.save(page)
             owner = SimpleNamespace(
                 pages=[],
+                scanner_profile=None,
                 cancel_requested=True,
                 _scan_streaming_enabled=True,
                 _scan_streamed_pages=0,
@@ -933,6 +1053,7 @@ class TwainProgressTests(unittest.TestCase):
         second = Path("page-0002.png")
         owner = SimpleNamespace(
             pages=[naps3.Page(path=first, label=first.name)],
+            scanner_profile=None,
             cancel_requested=False,
             current_process=None,
             current_escl_job_url=None,
@@ -945,6 +1066,23 @@ class TwainProgressTests(unittest.TestCase):
         naps3.MainWindow._scan_ready(owner, [first, second], "", {})
         owner.add_pages.assert_called_once_with([second])
         self.assertIsNone(owner.active_scan_dir)
+
+    def test_failed_twain_scan_replaces_previous_readiness_status(self) -> None:
+        profile = {"name": "Kyocera ECOSYS MA4000x", "backend": "twain"}
+        owner = SimpleNamespace(
+            scanner_profile=profile,
+            cancel_requested=False,
+            set_busy=mock.Mock(),
+            set_status=mock.Mock(),
+            _set_device_status=mock.Mock(),
+            show_error=mock.Mock(),
+        )
+        naps3.MainWindow._scan_ready(owner, [], "TWAIN-тайм-аут", {})
+        owner._set_device_status.assert_called_once_with(
+            "error", "Ошибка", "Сканирование TWAIN не завершилось."
+        )
+        owner.show_error.assert_called_once_with("Ошибка сканирования", "TWAIN-тайм-аут")
+        self.assertIs(owner.scanner_profile, profile)
 
     def test_complete_page_is_published_before_driver_exits(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

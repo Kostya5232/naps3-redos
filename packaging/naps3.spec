@@ -5,7 +5,7 @@
 %global _licensedir /usr/share/licenses
 
 Name:           naps3
-Version:        0.9.7
+Version:        0.9.10
 Release:        1.red80
 Summary:        Сканирование документов через SANE и eSCL
 License:        MIT AND BSD-2-Clause
@@ -20,6 +20,9 @@ Requires:       sane-backends-drivers-scanners
 Requires:       sane-airscan
 Requires:       ipp-usb
 Requires:       poppler-utils
+Requires:       libtiff.so.5()(64bit)
+Requires:       libjpeg.so.62()(64bit)
+Requires:       libusb-1.0.so.0()(64bit)
 Requires(post): systemd
 Requires(postun): systemd
 
@@ -131,6 +134,22 @@ exit 0
 %license %{_licensedir}/%{name}/LICENSE.ipp-usb
 
 %changelog
+* Fri Dec 04 2026 NAPS3 contributors <noreply@localhost> - 0.9.10-1.red80
+- Offer all discovered local USB scanners in one chooser.
+- Keep SANE discovery active when ipp-usb reports a scanner.
+- Correct the Windows TWAIN connection status.
+
+* Wed Nov 18 2026 NAPS3 contributors <noreply@localhost> - 0.9.9-1.red80
+- Keep private USB MA4000x discovery available alongside another eSCL scanner
+- Extend MA4000x connection timeouts and retry a transient busy open once
+- Check vendor library loading and exact USB node access before discovery
+- Require the actual libtiff, libjpeg and libusb ABIs used by the vendor backend
+
+* Thu Nov 05 2026 NAPS3 contributors <noreply@localhost> - 0.9.8-1.red80
+- Follow a selected network scanner by its exact DNS-SD service after IP changes
+- Bound retries for a sleeping Kyocera MA4000x USB feeder reporting no documents
+- Use the correct default port for HTTPS eSCL
+
 * Wed Oct 07 2026 NAPS3 contributors <noreply@localhost> - 0.9.7-1.red80
 
 - Offer an official, checksum-pinned Kyocera MA4000x SANE driver on USB connect

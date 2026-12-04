@@ -15,6 +15,8 @@ import lzma
 import os
 import platform
 import struct
+import subprocess
+import sys
 import tempfile
 import urllib.request
 import zipfile
@@ -38,6 +40,8 @@ ARCHIVE_SHA256 = "a0c3f9a303742520da94bb47b37da9866b2a45c1c5bd002c09317073544313
 RPM_NAME = "kyocera-sane-2.0-3523.x86_64.rpm"
 MAX_ARCHIVE_BYTES = 25 * 1024 * 1024
 MAX_PAYLOAD_BYTES = 80 * 1024 * 1024
+DISCOVERY_TIMEOUT = 25.0
+OPEN_TIMEOUT = 30.0
 
 _FILES = {
     "./etc/sane.d/kyocera_wc3_usb.conf": "sane/kyocera_wc3_usb.conf",
@@ -115,6 +119,62 @@ def sane_environment(root: Optional[Path] = None) -> Optional[dict[str, str]]:
     env["SANE_CONFIG_DIR"] = str(root / "sane")
     env.pop("SANE_AIRSCAN_DEVICE", None)
     return env
+
+
+def check_runtime(root: Optional[Path] = None) -> None:
+    """Load the pinned backend in a separate process, without opening USB."""
+    root = root or driver_root()
+    env = sane_environment(root)
+    if env is None:
+        raise KyoceraDriverError("Файлы драйвера Kyocera отсутствуют или неполны.")
+    backend = root / "lib" / f"libsane-{BACKEND}.so.1"
+    code = (
+        "import ctypes,os,sys; "
+        "ctypes.CDLL(sys.argv[1],mode=os.RTLD_NOW)"
+    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", code, str(backend)],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=8, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise KyoceraDriverError(
+            f"Не удалось проверить загрузку драйвера Kyocera: {exc}"
+        ) from exc
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", "replace").strip().splitlines()
+        reason = detail[-1] if detail else f"код {result.returncode}"
+        raise KyoceraDriverError(
+            "Драйвер Kyocera скачан, но его библиотека не загружается. "
+            "Установите обновлённый RPM NAPS3 через dnf: он включает "
+            "необходимые зависимости РЕД ОС.\n\n"
+            f"Причина: {reason}"
+        )
+
+
+def usb_access_error(sysfs_root: Path = Path("/sys/bus/usb/devices"),
+                     dev_root: Path = Path("/dev/bus/usb")) -> str:
+    """Report denied access only for the exact MA4000x USB node."""
+    for vendor in sysfs_root.glob("*/idVendor"):
+        try:
+            if vendor.read_text().strip().lower() != "0482":
+                continue
+            if vendor.with_name("idProduct").read_text().strip().lower() != "0de0":
+                continue
+            bus = int(vendor.with_name("busnum").read_text().strip())
+            device = int(vendor.with_name("devnum").read_text().strip())
+            node = dev_root / f"{bus:03d}" / f"{device:03d}"
+            if node.exists() and not os.access(node, os.R_OK | os.W_OK):
+                return (
+                    f"Нет доступа к USB Kyocera ({node}). "
+                    "Обновите RPM NAPS3 от имени администратора и "
+                    "переподключите USB-кабель: пакет применяет правило "
+                    "доступа только к MA4000x 0482:0de0."
+                )
+        except (OSError, ValueError):
+            continue
+    return ""
 
 
 def download_official_archive() -> bytes:

@@ -38,7 +38,7 @@ $makensisCandidates = @(
 if ($makensisCandidates.Count -eq 0) {
     throw "Не найден NSIS (makensis.exe)."
 }
-$makensis = $makensisCandidates[0]
+$makensis = $makensisCandidates | Select-Object -First 1
 
 $null = New-Item -ItemType Directory -Path $OutputDirectory -Force
 $installer = Join-Path $OutputDirectory "NAPS3-$version-Windows-$Architecture.exe"

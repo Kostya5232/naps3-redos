@@ -2,6 +2,21 @@
 """
 NAPS3 — графическое сканирование документов для РЕД ОС и Windows.
 
+Версия 0.9.10:
+- РЕД ОС показывает сканеры ipp-usb/eSCL и SANE в одном списке;
+- при первом запуске с несколькими USB-сканерами появляется окно выбора;
+- Windows показывает ожидание ответа TWAIN и отмечает сбой сканирования.
+
+Версия 0.9.9 (локальная сборка):
+- поиск другого ipp-usb МФУ не скрывает USB Kyocera MA4000x;
+- увеличено ожидание открытия Kyocera, краткая занятость повторяется один раз;
+- проверяются загрузка драйвера и права USB, причины отказа сохраняются в журнале.
+
+Версия 0.9.8 (локальная сборка):
+- сетевой профиль запоминает точное имя mDNS-сервиса и обновляет IP;
+- Kyocera MA4000x USB-АПД ограниченно повторяет ложный ответ «нет документов»;
+- HTTPS eSCL использует порт 443 по умолчанию.
+
 Версия 0.9.7:
 - при подключении Kyocera MA4000x по USB предлагается официальный SANE-драйвер;
 - драйвер загружается после согласия и размещается в профиле пользователя;
@@ -71,6 +86,7 @@ import argparse
 import concurrent.futures
 from collections import deque
 import json
+import ipaddress
 import locale
 import ssl
 import os
@@ -193,7 +209,7 @@ except ImportError as exc:
 
 APP_ID = "ru.redos.NAPS3"
 APP_NAME = "NAPS3"
-APP_VERSION = "0.9.7"
+APP_VERSION = "0.9.10"
 DEFAULT_MATCH = ""
 DEFAULT_SCANNER_NAME = "Сканер Windows" if IS_WINDOWS else "Сканер"
 DEFAULT_ESCL_URL = "http://127.0.0.1:60000/eSCL"
@@ -218,6 +234,7 @@ CONFIG_FILE = CONFIG_DIR / "settings.json"
 CONFIG_LOCK_FILE = CONFIG_DIR / "settings.lock"
 FAST_SANE_DIR = CACHE_DIR / "sane-fast"
 USB_SANE_DIR = CACHE_DIR / "sane-usb-hp"
+EPSON_SANE_BACKENDS = ("epson2", "epsonds", "epson", "epkowa")
 SCAN_LOG_FILE = CACHE_DIR / "scan.log"
 
 DEFAULT_EXPORT_FORMAT = "PDF"
@@ -624,6 +641,31 @@ def friendly_scan_error(raw: str, cancelled: bool = False) -> str:
     )
 
 
+def kyocera_usb_adf_empty_after_sleep(
+    profile: dict[str, object], source: str, error: str,
+) -> bool:
+    """Limit the wake-up retry to the observed MA4000x USB feeder symptom."""
+    if source not in {"ADF", "ADF Duplex"}:
+        return False
+    if profile.get("connection_kind") not in {"usb", "usb-sane"}:
+        return False
+    identity = " ".join(
+        str(profile.get(field) or "") for field in ("name", "device_id")
+    ).casefold()
+    if "ma4000x" not in identity:
+        return False
+    lower = error.casefold()
+    return any(
+        marker in lower
+        for marker in (
+            "document feeder out of documents",
+            "no documents",
+            "no paper",
+            "нет документов",
+        )
+    )
+
+
 def translate_scan_status(line: str) -> str:
     text = line.strip()
     lower = text.lower()
@@ -970,7 +1012,7 @@ def normalized_escl_url(url: str) -> str:
     if host in {"localhost", "::1"}:
         host = "127.0.0.1"
 
-    port = parsed.port or 80
+    port = parsed.port or (443 if parsed.scheme.casefold() == "https" else 80)
     path = parsed.path.rstrip("/")
     if not path:
         path = "/eSCL"
@@ -1259,6 +1301,14 @@ def network_escl_url(address: str, timeout: float = 2.5) -> str:
     return ""
 
 
+def is_ip_address(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
 def profile_scan_url(profile: dict[str, object]) -> str:
     saved = profile_url(profile)
     if saved:
@@ -1309,9 +1359,64 @@ def local_sane_backend_environment(backend: str) -> dict[str, str]:
             USB_SANE_DIR / "pixma",
             ["pixma"],
         )
+    if normalized in EPSON_SANE_BACKENDS:
+        return prepare_limited_sane_config(USB_SANE_DIR / normalized, [normalized])
     env = {**os.environ, "LC_ALL": "C"}
     env.pop("SANE_AIRSCAN_DEVICE", None)
     return env
+
+
+def query_sane_options(device_id: str, timeout: float) -> subprocess.CompletedProcess:
+    """Read one scanner's options, preserving Kyocera's last handshake stage."""
+    backend = sane_backend_name(device_id)
+    env = local_sane_backend_environment(backend)
+    is_kyocera = backend == kyocera_driver.BACKEND
+    if is_kyocera:
+        # These messages concern opening the session, without image transfers.
+        # Keep them in the child process, not in the app's environment.
+        env = {
+            **env,
+            "SANE_DEBUG_DLL": "3",
+            "SANE_DEBUG_KYOCERA_WC3_USB": "5",
+            "SANE_DEBUG_KYOCERA_WC3_USB_DEVCMD": "5",
+            "SANE_DEBUG_KYOCERA_LIBUSB": "5",
+        }
+    try:
+        result = subprocess.run(
+            ["scanimage", "-d", device_id, "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
+            check=False,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if is_kyocera:
+            details = safe_decode(exc.stdout or b"")
+            if exc.stderr:
+                details += "\n" + safe_decode(exc.stderr)
+            append_scan_log(
+                f"Kyocera USB option query timed out after {timeout:g}s "
+                f"for {device_id}: {compact_details(details, 6000)}"
+            )
+            logon = details.rfind("dev_dat_req_user_logon()")
+            if (
+                logon != -1
+                and "request connection OK!" in details[:logon]
+                and details.rstrip().endswith("kyocera_usb_read_bulk: trying to read 6 bytes")
+            ):
+                raise Naps3Error(
+                    "Kyocera приняла USB-подключение, но драйвер не дождался "
+                    "ответа при открытии сеанса сканирования. Сканирование не "
+                    "началось. Подробности сохранены в scan.log."
+                ) from exc
+        raise
+    if is_kyocera and result.returncode != 0:
+        append_scan_log(
+            f"Kyocera USB option query rc={result.returncode} "
+            f"for {device_id}: {compact_details(safe_decode(result.stdout), 6000)}"
+        )
+    return result
 
 
 def list_backend_devices(
@@ -1393,13 +1498,23 @@ def sane_backend_name(device_id: str) -> str:
 
 def is_selectable_sane_device(device_id: str) -> bool:
     """Exclude network discovery and virtual test devices from the local list."""
-    return sane_backend_name(device_id) not in {
+    return ":net:" not in device_id.casefold() and sane_backend_name(device_id) not in {
         "airscan",
         "escl",
         "net",
         "test",
         "v4l",
     }
+
+
+def epson_usb_present() -> bool:
+    for path in Path("/sys/bus/usb/devices").glob("*/idVendor"):
+        try:
+            if path.read_text(encoding="ascii").strip().casefold() == "04b8":
+                return True
+        except (OSError, UnicodeError):
+            continue
+    return False
 
 
 def build_sane_profile(
@@ -1451,9 +1566,8 @@ def discover_usb_scanners(
     """
     Find only scanners physically connected to this PC.
 
-    Fast path: ipp-usb/eSCL on 127.0.0.1.
-    Compatibility path: all locally installed SANE backends, including
-    Canon pixma, Epson, Brother and HP hpaio drivers.
+    Combine ipp-usb/eSCL on 127.0.0.1 with the locally installed SANE
+    drivers, including Canon pixma, Epson, Brother and HP hpaio.
     """
     if IS_WINDOWS:
         profiles: list[dict[str, object]] = []
@@ -1474,10 +1588,9 @@ def discover_usb_scanners(
         return []
 
     profiles: list[dict[str, object]] = []
+    kyocera_error = ""
 
-    url = discover_loopback_escl_url(match_filter)
-    if url:
-        capabilities = fetch_escl_capabilities(url, 1.2)
+    for url, capabilities in discover_loopback_escl_scanners():
         model = extract_escl_model(capabilities) or DEFAULT_SCANNER_NAME
         adf_capabilities = parse_escl_adf_capabilities(capabilities)
         profiles.append(
@@ -1495,91 +1608,151 @@ def discover_usb_scanners(
             }
         )
 
-    # ipp-usb may compete with a vendor backend for the same physical device.
-    # Once a working local eSCL proxy exists, keep that already-tested path and
-    # do not offer duplicate SANE entries for the same scanner.
-    if not url:
-        sane_output = list_system_sane_devices()
-        sane_items = parse_generic_sane_devices(sane_output)
+    has_kyocera_proxy = any(
+        "ma4000x" in str(profile["name"]).casefold() for profile in profiles
+    )
+    private_kyocera = (
+        kyocera_driver.usb_device_present()
+        and kyocera_driver.is_installed()
+        and not has_kyocera_proxy
+    )
+    try:
+        sane_items = parse_generic_sane_devices(list_system_sane_devices())
+    except Naps3Error:
+        if not profiles:
+            raise
+        sane_items = []
 
-        # Kyocera's optional backend lives in the user's profile. It is not
-        # registered in the system dll.conf and must be listed explicitly.
-        if kyocera_driver.usb_device_present() and kyocera_driver.is_installed():
-            private_env = kyocera_driver.sane_environment()
-            try:
-                private_list = subprocess.run(
-                    ["scanimage", "-L"],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    timeout=7,
-                    check=False,
-                    env=private_env,
-                )
-                if private_list.returncode == 0:
-                    sane_items.extend(parse_generic_sane_devices(
-                        safe_decode(private_list.stdout)
-                    ))
-                else:
-                    append_scan_log(
-                        "Kyocera private SANE discovery failed: "
-                        + compact_details(safe_decode(private_list.stdout), 400)
+    # Kyocera's optional backend lives in the user's profile. It is not
+    # registered in the system dll.conf and must be listed explicitly.
+    if private_kyocera:
+        private_env = kyocera_driver.sane_environment()
+        try:
+            kyocera_driver.check_runtime()
+            access_error = kyocera_driver.usb_access_error()
+            if access_error:
+                raise kyocera_driver.KyoceraDriverError(access_error)
+            private_list = subprocess.run(
+                ["scanimage", "-L"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=kyocera_driver.DISCOVERY_TIMEOUT,
+                check=False,
+                env={**private_env, "SANE_DEBUG_DLL": "3",
+                     "SANE_DEBUG_KYOCERA_WC3_USB": "2"},
+            )
+            output = safe_decode(private_list.stdout)
+            append_scan_log(
+                "Kyocera private SANE discovery "
+                f"rc={private_list.returncode}: {compact_details(output, 2400)}"
+            )
+            if private_list.returncode == 0:
+                found = parse_generic_sane_devices(output)
+                sane_items.extend(found)
+                if not found:
+                    kyocera_error = (
+                        "Kyocera MA4000x видна по USB, драйвер загружается, "
+                        "но не получает устройство. Разбудите МФУ и "
+                        "переподключите USB-кабель. Если ошибка повторится, "
+                        "возможен захват USB другой программой, в том числе "
+                        "ipp-usb. Подробности сохранены в scan.log."
                     )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                append_scan_log(f"Kyocera private SANE discovery failed: {exc}")
+            else:
+                kyocera_error = friendly_scan_error(output)
+        except (OSError, subprocess.TimeoutExpired,
+                kyocera_driver.KyoceraDriverError) as exc:
+            kyocera_error = str(exc)
+            append_scan_log(f"Kyocera private SANE discovery failed: {exc}")
 
-        # Vendor backends can be installed but omitted from the system
-        # dll.conf. Probe the two compatibility paths explicitly.
-        fallback_backends = (
-            ("pixma", USB_SANE_DIR / "pixma"),
-            ("hpaio", USB_SANE_DIR),
+    # A slow system backend can time out before scanimage prints any list.
+    # Try the Epson backends separately when an Epson is attached by USB.
+    if epson_usb_present() and not any(
+        sane_backend_name(item["id"]) in EPSON_SANE_BACKENDS
+        and is_selectable_sane_device(item["id"])
+        for item in sane_items
+    ):
+        sane_items.extend(parse_generic_sane_devices(list_backend_devices(
+            list(EPSON_SANE_BACKENDS), 7.0, USB_SANE_DIR / "epson-discovery",
+        )))
+
+    # Keep the older Canon and HP fallback for systems without a USB proxy.
+    fallback_backends = () if profiles else (
+        ("pixma", USB_SANE_DIR / "pixma"),
+        ("hpaio", USB_SANE_DIR),
+    )
+    for fallback_backend, config_dir in fallback_backends:
+        accepted_names = (
+            {"hp", "hpaio"}
+            if fallback_backend == "hpaio"
+            else {"pixma"}
         )
-        for fallback_backend, config_dir in fallback_backends:
-            accepted_names = (
-                {"hp", "hpaio"}
-                if fallback_backend == "hpaio"
-                else {"pixma"}
-            )
-            if any(
-                sane_backend_name(item.get("id", "")) in accepted_names
-                for item in sane_items
-            ):
-                continue
-            sane_items.extend(
-                parse_generic_sane_devices(
-                    list_backend_devices(
-                        [fallback_backend],
-                        7.0,
-                        config_dir,
-                    )
+        if any(
+            sane_backend_name(item.get("id", "")) in accepted_names
+            for item in sane_items
+        ):
+            continue
+        sane_items.extend(
+            parse_generic_sane_devices(
+                list_backend_devices(
+                    [fallback_backend],
+                    7.0,
+                    config_dir,
                 )
             )
+        )
 
-        for item in sane_items:
-            raw_device_id = item.get("id", "").strip()
-            if not raw_device_id or not is_selectable_sane_device(raw_device_id):
-                continue
-            backend = sane_backend_name(raw_device_id)
-            probe_env = local_sane_backend_environment(backend)
+    probed_devices: set[str] = set()
+    for item in sane_items:
+        raw_device_id = item.get("id", "").strip()
+        if not raw_device_id or not is_selectable_sane_device(raw_device_id):
+            continue
+        if raw_device_id in probed_devices:
+            continue
+        probed_devices.add(raw_device_id)
+        backend = sane_backend_name(raw_device_id)
+        is_kyocera = backend == kyocera_driver.BACKEND
+        if is_kyocera and has_kyocera_proxy and "ma4000x" in item["name"].casefold():
+            continue
+        probe = None
+        for attempt in range(2 if is_kyocera else 1):
             try:
-                probe = subprocess.run(
-                    ["scanimage", "-d", raw_device_id, "--help"],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    timeout=5,
-                    check=False,
-                    env=probe_env,
+                probe = query_sane_options(
+                    raw_device_id,
+                    kyocera_driver.OPEN_TIMEOUT if is_kyocera else 5,
                 )
-            except (OSError, subprocess.TimeoutExpired):
+            except (Naps3Error, OSError, subprocess.TimeoutExpired) as exc:
+                probe = None
+                if is_kyocera:
+                    kyocera_error = str(exc) if isinstance(exc, Naps3Error) else (
+                        "Kyocera MA4000x обнаружена, но не завершила "
+                        f"запрос параметров USB-сканера: {exc}"
+                    )
+                    append_scan_log(kyocera_error)
+                break
+            if probe.returncode == 0:
+                break
+            details = safe_decode(probe.stdout)
+            if (
+                is_kyocera and attempt == 0
+                and MainWindow._device_busy_error(details)
+            ):
+                append_scan_log("Kyocera USB open busy; retrying exact device")
+                time.sleep(2.0)
                 continue
-            if probe.returncode != 0:
-                append_scan_log(
-                    "SANE device ignored: listed but cannot be "
-                    f"opened: {compact_details(safe_decode(probe.stdout), 400)}"
-                )
-                continue
-            profiles.append(
-                build_sane_profile(item, safe_decode(probe.stdout))
+            break
+        if probe is None:
+            continue
+        if probe.returncode != 0:
+            if is_kyocera:
+                kyocera_error = friendly_scan_error(safe_decode(probe.stdout))
+            append_scan_log(
+                "SANE device ignored: listed but cannot be "
+                f"opened: {compact_details(safe_decode(probe.stdout), 400)}"
             )
+            continue
+        profiles.append(
+            build_sane_profile(item, safe_decode(probe.stdout))
+        )
 
     unique: list[dict[str, object]] = []
     seen: set[str] = set()
@@ -1589,6 +1762,8 @@ def discover_usb_scanners(
             continue
         seen.add(key)
         unique.append(profile)
+    if not unique and kyocera_error:
+        raise Naps3Error(kyocera_error)
     return unique
 
 
@@ -1925,6 +2100,10 @@ def mdns_escl_candidates(
             or target
         )
         values = text_records.get(key, {})
+        identifier = next(
+            (value for name, value in values.items() if name.casefold() == "uuid"),
+            "",
+        )
         resource = values.get("rs", "eSCL").strip().strip("/") or "eSCL"
         secure = service == "_uscans._tcp.local"
         scheme = "https" if secure else "http"
@@ -1941,6 +2120,9 @@ def mdns_escl_candidates(
                 "ip": host,
                 "id": "",
                 "url": url,
+                "mdns_instance": instance,
+                "mdns_hostname": target,
+                "mdns_uuid": identifier,
             }
         )
     return candidates
@@ -1999,6 +2181,78 @@ def network_candidate_address(item: dict[str, str]) -> str:
     return (item.get("url") or item.get("ip") or "").strip()
 
 
+def bind_network_profile_identity(
+    profile: dict[str, object],
+    packets: Optional[list[tuple[bytes, str]]] = None,
+) -> dict[str, object]:
+    """Remember the exact DNS-SD service while its saved IP is still valid."""
+    if profile.get("connection_kind") != "network" or profile.get("mdns_instance"):
+        return profile
+    url = profile_url(profile)
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if not host or not is_ip_address(host):
+        return profile  # DNS hostnames already survive DHCP address changes.
+    candidates = mdns_escl_candidates(
+        _collect_mdns_packets(1.5) if packets is None else packets
+    )
+    same_host = [item for item in candidates if item.get("ip") == host]
+    exact = [item for item in same_host if item.get("url") == url]
+    matches = exact or same_host
+    if len(matches) != 1:
+        return profile  # Ambiguous services must never be bound by model alone.
+    updated = dict(profile)
+    for field in ("mdns_instance", "mdns_hostname", "mdns_uuid"):
+        updated[field] = matches[0][field]
+    return updated
+
+
+def refresh_network_profile(
+    profile: dict[str, object],
+    packets: Optional[list[tuple[bytes, str]]] = None,
+) -> dict[str, object]:
+    """Resolve only the previously selected DNS-SD service to its current IP."""
+    instance = str(profile.get("mdns_instance") or "").casefold().rstrip(".")
+    if profile.get("connection_kind") != "network" or not instance:
+        return profile
+    candidates = mdns_escl_candidates(
+        _collect_mdns_packets(2.0) if packets is None else packets
+    )
+    matches = [
+        item for item in candidates
+        if item["mdns_instance"].casefold().rstrip(".") == instance
+    ]
+    expected_uuid = str(profile.get("mdns_uuid") or "").casefold()
+    if expected_uuid:
+        matches = [
+            item for item in matches
+            if item.get("mdns_uuid", "").casefold() == expected_uuid
+        ]
+    if len(matches) != 1:
+        raise Naps3Error(
+            "Не удалось найти выбранный сетевой сканер по его имени в сети. "
+            "Проверьте питание МФУ и поддержку mDNS в сети."
+        )
+    candidate = matches[0]
+    old_url = profile_url(profile)
+    if candidate["url"] != old_url and not fetch_escl_capabilities(candidate["url"], 2.0):
+        raise Naps3Error(
+            "Выбранный сетевой сканер найден по имени, но не отвечает по eSCL. "
+            "Проверьте его готовность."
+        )
+    updated = dict(profile)
+    updated["url"] = candidate["url"]
+    updated["ip"] = candidate["ip"]
+    updated["mdns_hostname"] = candidate["mdns_hostname"]
+    if candidate["url"] != old_url:
+        updated["device_id"] = ""  # SANE's old airscan:eN may point at the old IP.
+        append_scan_log(
+            "Selected network scanner address refreshed "
+            f"instance={candidate['mdns_instance']} "
+            f"old={old_url} new={candidate['url']}"
+        )
+    return updated
+
+
 def build_network_profile(
     name: str,
     address: str,
@@ -2029,7 +2283,7 @@ def build_network_profile(
                     name = item.get("name", "")
                 break
 
-    return {
+    profile = {
         "name": name.strip() or model or f"Сетевой сканер {host}",
         "url": url,
         "device_id": device_id,
@@ -2040,6 +2294,7 @@ def build_network_profile(
         "profile_source": "network-dialog",
         **adf_profile_fields(adf_capabilities),
     }
+    return bind_network_profile_identity(profile)
 
 
 def validate_registration_value(
@@ -2081,14 +2336,7 @@ def build_registered_sane_profile(
     output = ""
     for attempt in range(2):
         try:
-            probe = subprocess.run(
-                ["scanimage", "-d", device_id, "--help"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                timeout=8,
-                check=False,
-                env=local_sane_backend_environment(backend),
-            )
+            probe = query_sane_options(device_id, 8)
         except FileNotFoundError as exc:
             raise Naps3Error(
                 "Не установлен scanimage. Установите пакет sane-backends."
@@ -2381,11 +2629,9 @@ def probe_escl_url(url: str, timeout: float = 0.8) -> bool:
     return bool(fetch_escl_capabilities(url, timeout))
 
 
-def discover_loopback_escl_url(
-    match_filter: str = "",
-) -> str:
+def discover_loopback_escl_scanners() -> list[tuple[str, bytes]]:
     """
-    Find the current ipp-usb port on this PC.
+    Find ipp-usb scanners and keep the capabilities from each endpoint.
 
     Only 127.0.0.1 is checked. Network scanners are not contacted.
     """
@@ -2398,8 +2644,7 @@ def discover_loopback_escl_url(
     # Directly after connecting a cable or starting ipp-usb the TCP listener
     # appears slightly before the printer starts answering eSCL.  A single
     # 350 ms pass therefore made the application fall back to broken hpaio on
-    # this M428/M429.  The retry only runs when the fast pass found nothing;
-    # closed localhost ports still fail immediately.
+    # this M428/M429. Retry unanswered ports even if another scanner is ready.
     for attempt, timeout in enumerate((0.45, 1.2)):
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
             futures = {
@@ -2410,11 +2655,18 @@ def discover_loopback_escl_url(
                 data = future.result()
                 if data:
                     results.append((futures[future], data))
-        if results:
+        if len(results) == len(urls):
             break
         if attempt == 0:
+            found = {url for url, _ in results}
+            urls = [url for url in urls if url not in found]
             time.sleep(0.35)
 
+    return sorted(results)
+
+
+def discover_loopback_escl_url(match_filter: str = "") -> str:
+    results = discover_loopback_escl_scanners()
     if not results:
         return ""
 
@@ -2424,33 +2676,7 @@ def discover_loopback_escl_url(
             if filter_text in safe_decode(data).casefold():
                 return normalized_escl_url(url)
 
-    return normalized_escl_url(sorted(results, key=lambda item: item[0])[0][0])
-
-
-def default_profile_if_available(
-    match_filter: str = "",
-) -> Optional[dict[str, object]]:
-    if IS_WINDOWS:
-        return None
-
-    url = discover_loopback_escl_url(match_filter)
-    if not url:
-        return None
-
-    capabilities = fetch_escl_capabilities(url, 1.2)
-    adf_capabilities = parse_escl_adf_capabilities(capabilities)
-
-    return {
-        "name": extract_escl_model(capabilities) or DEFAULT_SCANNER_NAME,
-        "url": url,
-        "device_id": "",
-        "transport": "sane-airscan/eSCL через ipp-usb",
-        "connection_kind": "usb",
-        "ip": "127.0.0.1",
-        "saved_at": int(time.time()),
-        "profile_source": "loopback",
-        **adf_profile_fields(adf_capabilities),
-    }
+    return normalized_escl_url(results[0][0])
 
 
 def parse_airscan_candidates(
@@ -2651,9 +2877,12 @@ def parse_full_discovery_profile(
 
 def discover_scanner_profile(
     match_filter: str = "",
+    *,
+    usb_profiles: Optional[list[dict[str, object]]] = None,
 ) -> dict[str, object]:
     """Find a physical USB scanner first, then a matching network device."""
-    usb_profiles = discover_usb_scanners(match_filter)
+    if usb_profiles is None:
+        usb_profiles = discover_usb_scanners(match_filter)
     selected_usb = choose_usb_profile(usb_profiles, match_filter)
     if selected_usb:
         return selected_usb
@@ -2934,8 +3163,7 @@ class USBScannerDialog(Gtk.Dialog):
                 "Если WIA не сканирует, выберите TWAIN-вариант того же МФУ."
                 if IS_WINDOWS
                 else (
-                    "NAPS3 проверяет driverless ipp-usb/eSCL и установленные "
-                    "локальные SANE-драйверы, включая pixma и hpaio."
+                    "В списке доступны сканеры через ipp-usb/eSCL и локальные драйверы SANE."
                 )
             )
         )
@@ -2971,7 +3199,7 @@ class USBScannerDialog(Gtk.Dialog):
                 "производителя МФУ и переподключите USB-кабель."
                 if IS_WINDOWS
                 else (
-                    "Если списка нет, установите пакет SANE-драйвера вашего "
+                    "Если сканера нет в списке, установите пакет SANE-драйвера вашего "
                     "сканера и переподключите USB-кабель."
                 )
             )
@@ -3058,7 +3286,7 @@ class NetworkScannerDialog(Gtk.Dialog):
         area.set_border_width(18)
 
         title = Gtk.Label()
-        title.set_markup("<b>Выберите сетевое МФУ или укажите его IP</b>")
+        title.set_markup("<b>Выберите сетевое МФУ или укажите его имя</b>")
         title.set_xalign(0)
         area.pack_start(title, False, False, 0)
 
@@ -3096,12 +3324,12 @@ class NetworkScannerDialog(Gtk.Dialog):
         self.device_combo.connect("changed", self._device_changed)
         grid.attach(self.device_combo, 1, 0, 1, 1)
 
-        ip_label = Gtk.Label(label="IP, имя хоста или URL")
+        ip_label = Gtk.Label(label="Имя хоста, IP или URL")
         ip_label.set_xalign(0)
         grid.attach(ip_label, 0, 1, 1, 1)
 
         self.address_entry = Gtk.Entry()
-        self.address_entry.set_placeholder_text("Например: 172.27.5.67")
+        self.address_entry.set_placeholder_text("Например: kyocera-office.local")
         self.address_entry.set_activates_default(True)
         grid.attach(self.address_entry, 1, 1, 1, 1)
 
@@ -3115,8 +3343,9 @@ class NetworkScannerDialog(Gtk.Dialog):
 
         note = Gtk.Label(
             label=(
-                "Можно выбрать любое eSCL-совместимое МФУ, а не только M428f. "
-                "Сетевой адрес должен быть доступен с этого компьютера."
+                "Имя хоста сохраняет подключение при смене IP. Если МФУ "
+                "объявляет сервис mDNS, NAPS3 также запомнит его имя "
+                "и обновит адрес автоматически."
             )
         )
         note.set_xalign(0)
@@ -4661,9 +4890,14 @@ class MainWindow(Gtk.ApplicationWindow):
 
         def worker() -> None:
             try:
-                profile = default_profile_if_available(match_filter)
-                if not profile:
+                if IS_WINDOWS:
                     profile = discover_scanner_profile(match_filter)
+                else:
+                    profiles = discover_usb_scanners(match_filter)
+                    if len(profiles) > 1:
+                        GLib.idle_add(self._startup_usb_choices_ready, profiles)
+                        return
+                    profile = discover_scanner_profile(match_filter, usb_profiles=profiles)
                 GLib.idle_add(
                     self._profile_ready,
                     profile,
@@ -4683,6 +4917,9 @@ class MainWindow(Gtk.ApplicationWindow):
                 )
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _startup_usb_choices_ready(self, profiles: list[dict[str, object]]) -> bool:
+        return self._usb_scanners_ready(profiles, "", offer_driver_install=False)
 
     def _probe_saved_profile_async(self) -> None:
         profile = dict(self.scanner_profile or {})
@@ -4708,7 +4945,9 @@ class MainWindow(Gtk.ApplicationWindow):
                 checked_profile = dict(profile)
                 # Probe only the saved endpoint. General discovery can prefer
                 # another MFP while the selected one is asleep or disconnected.
-                url = profile_url(profile)
+                if profile.get("connection_kind") == "network":
+                    checked_profile = refresh_network_profile(checked_profile)
+                url = profile_url(checked_profile)
                 device_id = str(profile.get("device_id") or "")
                 if profile.get("backend") == "wia":
                     if not device_id or not probe_wia_device(device_id):
@@ -4740,20 +4979,17 @@ class MainWindow(Gtk.ApplicationWindow):
                     if not probe_escl_url(url):
                         raise Naps3Error(
                             "Выбранный сканер не отвечает. Разбудите МФУ и "
-                            "проверьте подключение. При смене адреса выберите "
-                            "это устройство заново."
+                            "проверьте подключение. Для меняющегося IP "
+                            "укажите имя хоста МФУ или подключите его через поиск сети."
                         )
                 elif device_id:
-                    env = local_sane_backend_environment(
-                        sane_backend_name(device_id)
-                    )
-                    result = subprocess.run(
-                        ["scanimage", "-d", device_id, "--help"],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        timeout=5,
-                        check=False,
-                        env=env,
+                    result = query_sane_options(
+                        device_id,
+                        (
+                            kyocera_driver.OPEN_TIMEOUT
+                            if sane_backend_name(device_id) == kyocera_driver.BACKEND
+                            else 5
+                        ),
                     )
                     if result.returncode != 0:
                         raise Naps3Error(
@@ -4978,6 +5214,8 @@ class MainWindow(Gtk.ApplicationWindow):
         self,
         profiles: list[dict[str, object]],
         error: str,
+        *,
+        offer_driver_install: bool = True,
     ) -> bool:
         self.set_busy(False)
         if error:
@@ -4988,7 +5226,8 @@ class MainWindow(Gtk.ApplicationWindow):
             )
             return False
         if (
-            not IS_WINDOWS
+            offer_driver_install
+            and not IS_WINDOWS
             and kyocera_driver.usb_device_present()
             and not kyocera_driver.is_installed()
             and not any(
@@ -5610,9 +5849,9 @@ class MainWindow(Gtk.ApplicationWindow):
         GLib.idle_add(
             self._set_device_profile,
             profile,
-            "Соединение TWAIN установлено. Идёт сканирование…"
+            "Запуск TWAIN. Ожидается ответ МФУ…"
             if is_twain else "Соединение WIA установлено. Идёт сканирование…",
-            "ready",
+            "checking" if is_twain else "ready",
         )
         GLib.idle_add(
             self.set_status,
@@ -5748,7 +5987,11 @@ class MainWindow(Gtk.ApplicationWindow):
                     if seen_pages == 0:
                         if '"error"' in stderr:
                             return [], twain_error_text(stdout, stderr), profile
-                        return [], "TWAIN-сканер не ответил вовремя. Задание остановлено.", profile
+                        return [], (
+                            "TWAIN-драйвер не передал страницу вовремя. "
+                            "Проверьте панель МФУ и наличие отдельного окна драйвера. "
+                            "Для проверки запустите сканирование через программу производителя."
+                        ), profile
             else:
                 stdout, stderr = process.communicate()
                 bridge_seconds = time.monotonic() - bridge_started
@@ -6633,6 +6876,8 @@ class MainWindow(Gtk.ApplicationWindow):
             if cached_profile is not None
             else discover_scanner_profile(match_filter)
         )
+        if profile.get("connection_kind") == "network":
+            profile = refresh_network_profile(profile)
 
         if (
             not profile.get("device_id")
@@ -6791,6 +7036,30 @@ class MainWindow(Gtk.ApplicationWindow):
         if self.cancel_requested:
             raise Naps3Error("Сканирование отменено пользователем.")
 
+        # Some sleeping MA4000x USB backends report an empty feeder before
+        # its paper sensor becomes ready. Never switch source or device, and
+        # retry only if no page was received at all.
+        for delay in (2.5, 4.0):
+            if not kyocera_usb_adf_empty_after_sleep(profile, source, error):
+                break
+            GLib.idle_add(
+                self.set_status,
+                "Kyocera выходит из сна; повторная проверка автоподатчика…",
+            )
+            append_scan_log(
+                "Kyocera USB ADF empty during wake; retrying exact device "
+                f"after {delay:.1f}s"
+            )
+            time.sleep(delay)
+            if self.cancel_requested:
+                raise Naps3Error("Сканирование отменено пользователем.")
+            files, error, profile = self._scan_once(
+                scan_dir, profile, source, mode, dpi, paper,
+                force_resolve_device=False,
+            )
+            if files:
+                return files, profile
+
         connection_kind = str(profile.get("connection_kind") or "")
         if (
             self._device_busy_error(error)
@@ -6914,6 +7183,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.current_process = None
         self.current_escl_job_url = None
         self.current_escl_response = None
+        selected_backend = (self.scanner_profile or {}).get("backend")
 
         if (
             (self.cancel_requested or error)
@@ -6935,6 +7205,8 @@ class MainWindow(Gtk.ApplicationWindow):
             self.cancel_requested = False
             partial = getattr(self, "_scan_streamed_pages", 0)
             append_scan_log(f"READY cancelled; project_pages_kept={partial}")
+            if selected_backend == "twain":
+                self._set_device_status("checking", "Выбран", "Сканирование TWAIN отменено.")
             self.set_status(
                 "Сканирование отменено; полученные страницы сохранены в проекте"
                 if partial else "Сканирование отменено"
@@ -6943,6 +7215,8 @@ class MainWindow(Gtk.ApplicationWindow):
 
         if error:
             partial = getattr(self, "_scan_streamed_pages", 0)
+            if selected_backend == "twain":
+                self._set_device_status("error", "Ошибка", "Сканирование TWAIN не завершилось.")
             self.set_status(
                 "Сканирование прервано; полученные страницы сохранены в проекте"
                 if partial else "Сканирование не выполнено"
@@ -6956,6 +7230,8 @@ class MainWindow(Gtk.ApplicationWindow):
         if profile:
             self.scanner_profile = dict(profile)
             self._update_source_options(self.scanner_profile)
+            if profile.get("backend") == "twain":
+                self._set_device_status("ready", "Готов", "TWAIN передал страницы.")
             try:
                 self._save_ui_settings()
             except OSError:

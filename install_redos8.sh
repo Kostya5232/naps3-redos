@@ -102,6 +102,7 @@ install_first_available sane-airscan
 install_first_available ipp-usb
 install_optional_first_available hplip hplip-common
 install_first_available poppler-utils poppler
+dnf -y install 'libtiff.so.5()(64bit)' 'libjpeg.so.62()(64bit)' 'libusb-1.0.so.0()(64bit)'
 
 # The distro example enables trace-all and DNS-SD retries. Both are unsuitable
 # on a production workstation with Avahi disabled and slow down colour duplex.

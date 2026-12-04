@@ -38,6 +38,7 @@ class ScannerRecoveryTests(PatchedTestCase):
         )
         self.patch(naps3, "append_scan_log")
         self.patch(naps3.GLib, "idle_add")
+        self.sleep = self.patch(naps3.time, "sleep")
         self.owner = SimpleNamespace(
             cancel_requested=False,
             set_status=mock.Mock(),
@@ -140,6 +141,17 @@ class ScannerRecoveryTests(PatchedTestCase):
         self.owner._scan_direct_escl.assert_called_once()
         self.discovery.assert_not_called()
 
+    def test_network_scan_refreshes_only_saved_service_before_scanning(self):
+        selected = {**self.other, "mdns_instance": "Kyocera._uscan._tcp.local"}
+        refreshed = {**selected, "url": "http://192.0.2.25/eSCL", "ip": "192.0.2.25"}
+        pages = [Path("page.png")]
+        self.owner._scan_direct_escl.return_value = (pages, refreshed)
+        with mock.patch.object(naps3, "refresh_network_profile", return_value=refreshed) as refresh:
+            self.assertEqual(self.scan(selected, stream_adf=True), (pages, refreshed))
+        refresh.assert_called_once_with(selected)
+        self.assertEqual(self.owner._scan_direct_escl.call_args.args[1], refreshed)
+        self.discovery.assert_not_called()
+
     def test_network_busy_does_not_start_sane_or_discover_other_device(self):
         self.owner._scan_direct_escl.side_effect = naps3.Naps3Error("HTTP 503")
         with self.assertRaises(naps3.Naps3Error):
@@ -147,14 +159,46 @@ class ScannerRecoveryTests(PatchedTestCase):
         self.owner._scan_once.assert_not_called()
         self.discovery.assert_not_called()
 
-    def test_no_documents_does_not_retry_or_change_device(self):
+    def test_sleeping_kyocera_retries_empty_adf_on_same_device(self):
+        pages = [Path("front.png")]
+        self.owner._scan_once.side_effect = [
+            ([], "scanimage: sane_start: Document feeder out of documents", self.selected),
+            (pages, "", self.selected),
+        ]
+        self.assertEqual(self.scan(self.selected), (pages, self.selected))
+        self.assertEqual(self.owner._scan_once.call_count, 2)
+        for call in self.owner._scan_once.call_args_list:
+            self.assertEqual(call.args[1]["device_id"], self.selected["device_id"])
+            self.assertEqual(call.args[2], "ADF Duplex")
+        self.discovery.assert_not_called()
+
+    def test_empty_kyocera_adf_stops_after_bounded_retries(self):
         self.owner._scan_once.return_value = (
             [], "scanimage: sane_start: Document feeder out of documents", self.selected
         )
         with self.assertRaisesRegex(naps3.Naps3Error, "автоподатчике нет документов"):
             self.scan(self.selected)
+        self.assertEqual(self.owner._scan_once.call_count, 3)
+        self.assertEqual([call.args[1] for call in self.owner._scan_once.call_args_list],
+                         [self.selected] * 3)
+        self.assertEqual(self.sleep.call_args_list, [mock.call(2.5), mock.call(4.0)])
+        self.discovery.assert_not_called()
+
+    def test_cancel_during_kyocera_wake_does_not_restart_feeder(self):
+        self.owner._scan_once.return_value = ([], "No documents", self.selected)
+        self.sleep.side_effect = lambda _delay: setattr(self.owner, "cancel_requested", True)
+        with self.assertRaisesRegex(naps3.Naps3Error, "отменено"):
+            self.scan(self.selected)
         self.owner._scan_once.assert_called_once()
         self.discovery.assert_not_called()
+
+    def test_other_usb_scanner_does_not_retry_empty_adf(self):
+        profile = {**self.selected, "name": "Other MFP", "device_id": "pixma:other"}
+        self.owner._scan_once.return_value = ([], "No documents", profile)
+        with self.assertRaisesRegex(naps3.Naps3Error, "автоподатчике нет документов"):
+            self.scan(profile)
+        self.owner._scan_once.assert_called_once()
+        self.sleep.assert_not_called()
 
     def test_cancel_before_scan_does_not_start_discovery(self):
         self.owner.cancel_requested = True
@@ -326,6 +370,7 @@ class StartupProfileTests(PatchedTestCase):
         self.sane_config = self.patch(
             naps3, "prepare_limited_sane_config", return_value={"LC_ALL": "C"}
         )
+        self.patch(naps3, "_collect_mdns_packets", return_value=[])
         self.idle = self.patch(naps3.GLib, "idle_add")
         self.patch(
             naps3.threading, "Thread",
